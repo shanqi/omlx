@@ -2281,29 +2281,55 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             else self.o_proj(output * mx.sigmoid(gate))
         )
 
-    def _gathered_text_decode(
+    def _gathered_text_prologue(
         self,
         x: mx.array,
         cache: QSAKVCache,
-        position_ids: Optional[mx.array] = None,
-    ) -> mx.array:
-        """Append one token and attend only to QSA-selected cached K/V rows."""
-
+        position_ids: Optional[mx.array],
+        *,
+        target_verify: bool,
+    ):
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = (
-            self.q_proj(x),
-            self.k_proj(x),
-            self.v_proj(x),
-        )
         past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len
+        fused = length <= attn_fused.MAX_ROWS and self._fused_projections_ready(
+            x, position_ids
         )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
-        )
+        if fused:
+            q_out, projected_raw, v_out, queries, new_keys, text_position_ids = (
+                self._fused_prologue(x, past_len, position_ids)
+            )
+            values = v_out.reshape(
+                batch, length, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            keys, values = cache.update_and_fetch(new_keys, values)
+            gate = q_out.reshape(
+                length, self.num_attention_heads, 2, -1
+            )[:, :, 1].reshape(batch, length, -1)
+        else:
+            q_proj_output, new_keys, new_values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            )
+            text_position_ids, rotary_position_ids = _split_text_mrope_positions(
+                position_ids, batch, length, past_len
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output,
+                new_keys,
+                new_values,
+                cache,
+                rotary_position_ids,
+                None,
+                None,
+            )
+            projected_raw = (
+                _target_verify_linear(self.indexer.index_qk_proj, x)
+                if target_verify
+                else self.indexer.index_qk_proj(x)
+            )
 
-        projected = self.indexer.index_qk_proj(x).reshape(
+        projected = projected_raw.reshape(
             batch,
             length,
             self.indexer.n_heads + self.indexer.kv_heads,
@@ -2313,6 +2339,44 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             projected[:, :, : self.indexer.n_heads]
         ).transpose(0, 2, 1, 3)
         raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
+        index_queries = self.indexer._apply_rope(
+            index_queries,
+            text_position_ids,
+        ).transpose(0, 2, 1, 3)
+        return (
+            fused,
+            past_len,
+            queries,
+            keys,
+            values,
+            gate,
+            index_queries,
+            raw_index_keys,
+            text_position_ids,
+        )
+
+    def _gathered_text_decode(
+        self,
+        x: mx.array,
+        cache: QSAKVCache,
+        position_ids: Optional[mx.array] = None,
+    ) -> mx.array:
+        """Append one token and attend only to QSA-selected cached K/V rows."""
+
+        batch, length, _ = x.shape
+        (
+            fused,
+            _,
+            queries,
+            keys,
+            values,
+            gate,
+            index_queries,
+            raw_index_keys,
+            text_position_ids,
+        ) = self._gathered_text_prologue(
+            x, cache, position_ids, target_verify=False
+        )
         cache.update_indexer(raw_index_keys, text_position_ids)
         pooled_index_keys = cache.pooled_indexer_keys(
             self.indexer.compress_ratio,
@@ -2320,10 +2384,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.indexer._apply_rope,
             cache_tag=self.indexer,
         )
-        index_queries = self.indexer._apply_rope(
-            index_queries,
-            text_position_ids,
-        ).transpose(0, 2, 1, 3)
 
         output = contiguous_causal_gathered_qsa_decode(
             queries,
@@ -2338,8 +2398,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             compress_ratio=self.indexer.compress_ratio,
             token_budget=self.indexer.token_budget,
         )
-        output = output.reshape(batch, length, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        gated = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+        return self._fused_output(gated, length) if fused else self.o_proj(gated)
 
     def _row_exact_gathered_verify_eligible(
         self,
@@ -2390,31 +2450,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """
 
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = _target_verify_linears(
-            (self.q_proj, self.k_proj, self.v_proj), x
-        )
-        past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len
-        )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
-        )
-
-        projected = _target_verify_linear(self.indexer.index_qk_proj, x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
-        )
-        index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
-        ).transpose(0, 2, 1, 3)
-        raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
-        index_queries = self.indexer._apply_rope(
+        (
+            fused,
+            past_len,
+            queries,
+            keys,
+            values,
+            gate,
             index_queries,
+            raw_index_keys,
             text_position_ids,
-        ).transpose(0, 2, 1, 3)
+        ) = self._gathered_text_prologue(
+            x, cache, position_ids, target_verify=True
+        )
 
         ratio = self.indexer.compress_ratio
         grouped_scores = None
@@ -2481,8 +2529,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 ).transpose(0, 2, 1, 3)
             outputs.append(output)
         output = outputs[0] if length == 1 else mx.concatenate(outputs, axis=1)
-        output = output.reshape(batch, length, -1)
-        return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        gated = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+        return (
+            self._fused_output(gated, length)
+            if fused
+            else _target_verify_linear(self.o_proj, gated)
+        )
 
     def _row_exact_masked_verify_eligible(
         self,
@@ -3060,17 +3112,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ):
             return 0
         indexer = self.indexer
-        past = cache.offset
         # The indexer returns no mask while its blocks fit the budget; past it
         # only a decode row gets here (_masked_decode).
         dense = (cache._index_offset + rows) // indexer.compress_ratio <= indexer.block_topk
-        if not (dense or rows == 1):
-            return 0
-        if (
-            not self._dense_sdpa_gate_ready(x, position_ids)
-            or dense
-            and attn_fused.row_plan(past + 1, past + rows) is None
-            or not self._fused_projections_ready(x, position_ids)
+        if not (dense or rows == 1) or not self._fused_projections_ready(
+            x, position_ids
         ):
             return 0
         return rows
@@ -3297,20 +3343,62 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         keys, values = cache.update_and_fetch(keys, values)
         # MLX's own sigmoid of each head's gate half.
         gate = mx.sigmoid(q_out.reshape(rows, self.num_attention_heads, 2, -1)[:, :, 1])
-        if qsa_mask is None:
+        plan = (
+            attn_fused.row_plan(past + 1, past + rows)
+            if qsa_mask is None and self._dense_sdpa_gate_ready(x, position_ids)
+            else None
+        )
+        if plan is not None:
             output = attn_fused.dense_sdpa_gate(
                 queries,
                 keys,
                 values,
                 gate,
                 self.scale,
-                attn_fused.row_plan(past + 1, past + rows),
+                plan,
             )
         else:
-            output = masked_decode_sdpa(queries, keys, values, qsa_mask, self.scale)
+            output = (
+                masked_decode_sdpa(queries, keys, values, qsa_mask, self.scale)
+                if qsa_mask is not None
+                else (
+                    q35_language._qwen3_5_left_padded_attention(
+                        queries,
+                        keys,
+                        values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask="causal",
+                    )
+                    if rows > 1
+                    else None
+                )
+            )
             if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    queries, keys, values, cache=cache, scale=self.scale, mask=qsa_mask
+                output = (
+                    q35_language.scaled_dot_product_attention(
+                        queries,
+                        keys,
+                        values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask=qsa_mask,
+                    )
+                    if rows == 1
+                    else mx.concatenate(
+                        [
+                            q35_language.scaled_dot_product_attention(
+                                queries[:, :, r : r + 1],
+                                keys[..., : past + r + 1, :],
+                                values[..., : past + r + 1, :],
+                                cache=cache,
+                                scale=self.scale,
+                                mask=None,
+                            )
+                            for r in range(rows)
+                        ],
+                        axis=2,
+                    )
                 )
             output = output.transpose(0, 2, 1, 3).reshape(1, rows, -1) * gate.reshape(
                 1, rows, -1

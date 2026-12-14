@@ -184,11 +184,20 @@ def _prefill(attn, tokens: int, seed: int):
     return cache
 
 
-def _step(attn, cache, x):
+def _text_positions(start: int, length: int) -> mx.array:
+    return mx.arange(start, start + length, dtype=mx.int32)[None]
+
+
+def _step(attn, cache, x, *, text_positions: bool = False):
     """One served call: a decode row, or a row-exact verify window."""
     rows = x.shape[1]
+    pos = (
+        _text_positions(cache.offset, rows)
+        if text_positions
+        else _positions(cache.offset, rows)
+    )
     if rows == 1:
-        out = attn(x, mask=None, cache=cache, position_ids=_positions(cache.offset, 1))
+        out = attn(x, mask=None, cache=cache, position_ids=pos)
         mx.eval(out)
         return out
     qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
@@ -197,7 +206,7 @@ def _step(attn, cache, x):
             x,
             mask="causal",
             cache=cache,
-            position_ids=_positions(cache.offset, rows),
+            position_ids=pos,
             target_verify=True,
         )
         mx.eval(out)
@@ -235,7 +244,9 @@ def _prefill_chunked(attn, tokens: int, seed: int, chunk: int = 4096):
     return cache
 
 
-def _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, seeds):
+def _assert_fused_equals_mlx(
+    monkeypatch, attn, cache, rows, seeds, *, text_positions: bool = False
+):
     """Each call through the kernels equals the MLX path: output and cache."""
     prologues = []
     prologue = attn._fused_prologue
@@ -249,12 +260,12 @@ def _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, seeds):
         x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
 
         monkeypatch.setattr(attn, "_fused_prologue", counting)
-        got = _step(attn, cache, x)
+        got = _step(attn, cache, x, text_positions=text_positions)
         got_state = _state(cache)
         cache.trim(rows)
 
         monkeypatch.setattr(attn_fused, "_DISABLED", True)
-        want = _step(attn, cache, x)
+        want = _step(attn, cache, x, text_positions=text_positions)
         want_state = _state(cache)
         cache.trim(rows)
         monkeypatch.setattr(attn_fused, "_DISABLED", False)
@@ -269,21 +280,16 @@ def _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, seeds):
 # rows sitting right below MLX's two-pass switch at 1024 keys (a decode at
 # 1023 sees 1024 keys); 1500: two-pass rows; 2043: the last window (eight
 # rows) the indexer still leaves dense.
-@requires_kernels
 @pytest.mark.parametrize("context", [0, 700, 1016, 1023, 1500, 2043])
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 16])
 def test_dense_rows_equal_mlx_path(monkeypatch, context, rows):
     attn = _attention(seed=3)
     cache = _prefill(attn, context, seed=4)
     prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11, 12))
-    # Windows whose rows share an SDPA plan take the kernels (a 16-row window
-    # at 2043 already passes the indexer's dense budget).
-    dense = context + rows <= 2043 + 8
-    if dense and attn_fused.row_plan(context + 1, context + rows) is not None:
+    if context + rows <= 2043 + 8:
         assert prologues == [rows, rows]
 
 
-@requires_kernels
 @pytest.mark.parametrize("context", [0, 700, 1500])
 @pytest.mark.parametrize("rows", [1, 4, 16])
 def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
@@ -292,7 +298,6 @@ def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
     assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
 
 
-@requires_kernels
 @pytest.mark.parametrize("rows", [1, 4, 16])
 def test_trellis_rows_equal_mlx_path(monkeypatch, rows):
     attn = _trellis_attention(seed=3)
@@ -303,7 +308,6 @@ def test_trellis_rows_equal_mlx_path(monkeypatch, rows):
 # Past the block budget: a decode row (_masked_decode) and a row-exact verify
 # window (_row_exact_masked_verify) keep the indexer's selection and the
 # selected-keys SDPA around the fused projections, norms and MRoPE.
-@requires_kernels
 @pytest.mark.parametrize("context", [2060, 24000])
 def test_masked_rows_equal_mlx_path(monkeypatch, context):
     attn = _attention(seed=7)
@@ -313,7 +317,18 @@ def test_masked_rows_equal_mlx_path(monkeypatch, context):
         assert prologues == [rows]
 
 
-@requires_kernels
+@pytest.mark.parametrize("context", [2046, 2060])
+def test_gathered_text_rows_equal_mlx_path(monkeypatch, context):
+    attn = _attention(seed=7)
+    cache = _prefill_chunked(attn, context, seed=8)
+    row_counts = (4, 8) if context == 2046 else (1, 2, 4, 8, 16)
+    for rows in row_counts:
+        prologues = _assert_fused_equals_mlx(
+            monkeypatch, attn, cache, rows, (13,), text_positions=True
+        )
+        assert prologues == [rows]
+
+
 @pytest.mark.parametrize("context", [0, 1023, 1500, 2043])
 @pytest.mark.parametrize("rows", [1, 4, 16])
 def test_yarn_dense_rows_equal_mlx_path(monkeypatch, context, rows):
@@ -321,11 +336,10 @@ def test_yarn_dense_rows_equal_mlx_path(monkeypatch, context, rows):
     assert attn.rotary_emb.attention_scaling > 1
     cache = _prefill(attn, context, seed=4)
     prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,))
-    if context + rows <= 2043 + 8 and attn_fused.row_plan(context + 1, context + rows):
+    if context + rows <= 2043 + 8:
         assert prologues == [rows]
 
 
-@requires_kernels
 def test_yarn_masked_rows_equal_mlx_path(monkeypatch):
     attn = _attention(seed=7, config=_YARN_CONFIG)
     cache = _prefill_chunked(attn, 2060, seed=8)
